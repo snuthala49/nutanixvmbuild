@@ -1,0 +1,26 @@
+# Prism Central connection
+nutanix_endpoint = "10.10.10.10"
+nutanix_port     = 9440
+nutanix_insecure = true
+
+# Authentication option 1: API key (recommended for Prism Central)
+# nutanix_api_key = "paste_api_key_here"
+
+# Authentication option 2: Username/password
+# nutanix_username = "admin"
+# nutanix_password = "replace_me"
+
+# Nutanix object names
+cluster_name = "Your-Cluster-Name"
+subnet_name  = "Your-Subnet-Name"
+
+# Leave blank for a bare VM dry-run without an OS image
+image_name = ""
+
+# VM spec (requested)
+vm_name                 = "vm-01"
+vm_num_sockets          = 1
+vm_num_cores_per_socket = 1
+vm_memory_size_gib      = 4
+vm_disk_size_gib        = 50
+vm_power_state          = "ON"
