@@ -1,0 +1,246 @@
+name: Nutanix VM Terraform
+
+on:
+  workflow_dispatch:
+    inputs:
+      terraform_action:
+        description: "Terraform action"
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+        default: plan
+      cluster_name:
+        description: "Nutanix AHV cluster name"
+        required: true
+        type: string
+      nutanix_endpoint:
+        description: "Prism Central endpoint IP/FQDN"
+        required: true
+        type: string
+      subnet_name:
+        description: "Subnet name for VM NIC"
+        required: true
+        type: string
+      image_name:
+        description: "Image name. Leave blank for a bare VM dry-run."
+        required: false
+        type: string
+      vm_name:
+        description: "VM name"
+        required: true
+        type: string
+        default: "gha-vm-01"
+      cpu:
+        description: "vCPU count"
+        required: true
+        type: number
+        default: 1
+      ram_gib:
+        description: "RAM in GiB"
+        required: true
+        type: number
+        default: 4
+      disk_gib:
+        description: "Disk size in GiB"
+        required: true
+        type: number
+        default: 50
+      nutanix_port:
+        description: "Prism Central port"
+        required: true
+        type: number
+        default: 9440
+      nutanix_insecure:
+        description: "Allow self-signed cert (true/false)"
+        required: true
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "true"
+      auth_method:
+        description: "Credential method"
+        required: true
+        type: choice
+        options:
+          - api_key
+          - userpass
+        default: api_key
+
+permissions:
+  contents: read
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    env:
+      TF_IN_AUTOMATION: true
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Export TF variables from workflow inputs
+        run: |
+          {
+            echo "TF_VAR_cluster_name=${{ github.event.inputs.cluster_name }}"
+            echo "TF_VAR_nutanix_endpoint=${{ github.event.inputs.nutanix_endpoint }}"
+            echo "TF_VAR_subnet_name=${{ github.event.inputs.subnet_name }}"
+            echo "TF_VAR_image_name=${{ github.event.inputs.image_name }}"
+            echo "TF_VAR_vm_name=${{ github.event.inputs.vm_name }}"
+            echo "TF_VAR_vm_num_sockets=1"
+            echo "TF_VAR_vm_num_cores_per_socket=${{ github.event.inputs.cpu }}"
+            echo "TF_VAR_vm_memory_size_gib=${{ github.event.inputs.ram_gib }}"
+            echo "TF_VAR_vm_disk_size_gib=${{ github.event.inputs.disk_gib }}"
+            echo "TF_VAR_nutanix_port=${{ github.event.inputs.nutanix_port }}"
+            echo "TF_VAR_nutanix_insecure=${{ github.event.inputs.nutanix_insecure }}"
+          } >> "$GITHUB_ENV"
+
+      - name: Export credentials from GitHub Secrets
+        run: |
+          if [ "${{ github.event.inputs.auth_method }}" = "api_key" ]; then
+            if [ -z "${{ secrets.NUTANIX_API_KEY }}" ]; then
+              echo "Missing secret: NUTANIX_API_KEY"
+              exit 1
+            fi
+            echo "TF_VAR_nutanix_api_key=${{ secrets.NUTANIX_API_KEY }}" >> "$GITHUB_ENV"
+          else
+            if [ -z "${{ secrets.NUTANIX_USERNAME }}" ] || [ -z "${{ secrets.NUTANIX_PASSWORD }}" ]; then
+              echo "Missing secrets: NUTANIX_USERNAME and/or NUTANIX_PASSWORD"
+              exit 1
+            fi
+            echo "TF_VAR_nutanix_username=${{ secrets.NUTANIX_USERNAME }}" >> "$GITHUB_ENV"
+            echo "TF_VAR_nutanix_password=${{ secrets.NUTANIX_PASSWORD }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Prism Central REST API sanity check
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          api_base="https://${{ github.event.inputs.nutanix_endpoint }}:${{ github.event.inputs.nutanix_port }}"
+          curl_args=(--silent --show-error --fail --request POST --header 'Content-Type: application/json')
+
+          if [ "${{ github.event.inputs.nutanix_insecure }}" = "true" ]; then
+            curl_args+=(--insecure)
+          fi
+
+          if [ "${{ github.event.inputs.auth_method }}" = "api_key" ]; then
+            curl_args+=(--header "X-Ntnx-Api-Key: $TF_VAR_nutanix_api_key")
+          else
+            curl_args+=(--user "$TF_VAR_nutanix_username:$TF_VAR_nutanix_password")
+          fi
+
+          check_endpoint() {
+            local resource_kind="$1"
+            local label="$2"
+            local response_file
+            response_file="$(mktemp)"
+
+            http_code="$(curl "${curl_args[@]}" \
+              --output "$response_file" \
+              --write-out '%{http_code}' \
+              "$api_base/api/nutanix/v3/${resource_kind}s/list" \
+              --data "{\"kind\":\"${resource_kind}\",\"length\":1}")"
+
+            if [ "$http_code" != "200" ]; then
+              echo "REST API check failed for ${label} (${resource_kind}s/list). HTTP ${http_code}"
+              cat "$response_file"
+              exit 1
+            fi
+
+            rm -f "$response_file"
+            echo "REST API check passed for ${label}."
+          }
+
+          check_endpoint "cluster" "clusters"
+          check_endpoint "subnet" "subnets"
+
+          if [ -n "${{ github.event.inputs.image_name }}" ]; then
+            check_endpoint "image" "images"
+          fi
+
+      - name: Resolve Prism Central object IDs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          api_base="https://${{ github.event.inputs.nutanix_endpoint }}:${{ github.event.inputs.nutanix_port }}"
+          auth_args=()
+
+          if [ "${{ github.event.inputs.nutanix_insecure }}" = "true" ]; then
+            auth_args+=(--insecure)
+          fi
+
+          if [ "${{ github.event.inputs.auth_method }}" = "api_key" ]; then
+            auth_args+=(--header "X-Ntnx-Api-Key: $TF_VAR_nutanix_api_key")
+          else
+            auth_args+=(--user "$TF_VAR_nutanix_username:$TF_VAR_nutanix_password")
+          fi
+
+          resolve_uuid() {
+            local resource_kind="$1"
+            local object_name="$2"
+            local label="$3"
+            local uuid
+            local response_file
+            response_file="$(mktemp)"
+
+            curl --silent --show-error --fail --request POST --header 'Content-Type: application/json' \
+              "${auth_args[@]}" \
+              --output "$response_file" \
+              "$api_base/api/nutanix/v3/${resource_kind}s/list" \
+              --data "{\"kind\":\"${resource_kind}\",\"length\":200}" >/dev/null
+
+            uuid="$(jq -r --arg name "$object_name" '
+              [
+                (.entities // .data // .resources // [])[]
+                | select((.spec.name // .name // empty) == $name)
+                | (.metadata.uuid // .metadata.ext_id // .uuid // .ext_id // empty)
+              ][0] // empty
+            ' "$response_file")"
+
+            rm -f "$response_file"
+
+            if [ -z "$uuid" ] || [ "$uuid" = "null" ]; then
+              echo "Unable to resolve ${label} named '$object_name' via Prism Central REST API"
+              exit 1
+            fi
+
+            echo "${label} UUID: ${uuid}"
+          }
+
+          resolve_uuid "cluster" "${{ github.event.inputs.cluster_name }}" "Cluster"
+          resolve_uuid "subnet" "${{ github.event.inputs.subnet_name }}" "Subnet"
+
+          if [ -n "${{ github.event.inputs.image_name }}" ]; then
+            resolve_uuid "image" "${{ github.event.inputs.image_name }}" "Image"
+          else
+            echo "Image UUID lookup skipped because image_name is blank."
+          fi
+
+      - name: Terraform Init
+        run: terraform init -input=false
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        if: github.event.inputs.terraform_action == 'plan' || github.event.inputs.terraform_action == 'apply'
+        run: terraform plan -input=false -out=tfplan
+
+      - name: Terraform Apply
+        if: github.event.inputs.terraform_action == 'apply'
+        run: terraform apply -input=false -auto-approve tfplan
+
+      - name: Terraform Destroy
+        if: github.event.inputs.terraform_action == 'destroy'
+        run: terraform destroy -input=false -auto-approve
