@@ -23,8 +23,7 @@ This Terraform template creates one VM in Nutanix Prism Central using the v2 pro
 
 ## Files
 
-- `versions.tf`: Terraform and provider version requirements
-- `provider.tf`: Nutanix provider configuration
+- `provider.tf`: Terraform/provider requirements and Nutanix provider configuration
 - `variables.tf`: Input variables and defaults
 - `main.tf`: Data lookups and VM resource
 - `outputs.tf`: Useful outputs
